@@ -176,40 +176,109 @@ contract TimeLockMerkleDropH20Test is Test {
         assertEq(drop.claimCount(), 0);
     }
 
-    /// @dev A one-node tree verifies trivially (empty proof, leaf == root). This exercises the full
-    ///      success path on the production contract without knowing the real leaves, and documents
-    ///      a property of OpenZeppelin MerkleProof the operators must be aware of (see README).
-    function test_claimSucceedsAtUnlockWithRootAsLeaf() public {
+    /// @dev The public root with an empty proof satisfies `MerkleProof.verify` (and so `verifyLeaf`,
+    ///      which the brief defines as exactly that call), but it proves membership of nothing and
+    ///      must never be claimable. Success paths are exercised on the known tree in
+    ///      TimeLockMerkleDropH20Claims.t.sol.
+    function test_claimRejectsRootAsLeafWithEmptyProofAtUnlock() public {
         vm.warp(UNLOCK_AT);
         bytes32[] memory proof;
-        assertTrue(drop.verifyLeaf(ROOT, proof));
+        assertTrue(drop.verifyLeaf(ROOT, proof), "verifyLeaf stays the plain MerkleProof.verify");
 
-        vm.expectEmit(true, true, true, true, address(drop));
-        emit TimeLockMerkleDropH20.DropClaimed(20, 7, alice, ROOT, UNLOCK_AT);
         vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropH20.InvalidProof.selector);
         drop.claim(7, ROOT, proof);
 
-        assertTrue(drop.isClaimed(7));
+        assertFalse(drop.isClaimed(7));
         (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(7);
-        assertEq(claimant, alice);
-        assertEq(leaf, ROOT);
-        assertEq(claimedAt, UNLOCK_AT);
-        assertEq(drop.claimCount(), 1);
+        assertEq(claimant, address(0));
+        assertEq(leaf, bytes32(0));
+        assertEq(claimedAt, 0);
+        assertEq(drop.claimCount(), 0);
     }
 
-    function test_claimSucceedsOneSecondBeforeExpiryAndDuplicateReverts() public {
+    function test_claimRejectsRootAsLeafOneSecondBeforeExpiry() public {
         vm.warp(EXPIRES_AT - 1);
         bytes32[] memory proof;
-        vm.prank(bob);
-        drop.claim(3, ROOT, proof);
-        assertTrue(drop.isClaimed(3));
+        uint256[4] memory idx = [uint256(0), 3, 256, type(uint256).max];
+        for (uint256 i; i < idx.length; ++i) {
+            vm.prank(bob);
+            vm.expectRevert(TimeLockMerkleDropH20.InvalidProof.selector);
+            drop.claim(idx[i], ROOT, proof);
+            assertFalse(drop.isClaimed(idx[i]));
+        }
+        assertEq(drop.claimCount(), 0);
+    }
 
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(TimeLockMerkleDropH20.AlreadyClaimed.selector, 3));
-        drop.claim(3, ROOT, proof);
+    function testFuzz_claimRejectsEveryEmptyProof(uint256 index, bytes32 leaf, uint32 offset, address caller) public {
+        vm.warp(uint256(UNLOCK_AT) + (uint256(offset) % 86_400));
+        bytes32[] memory proof;
+        vm.prank(caller);
+        vm.expectRevert(TimeLockMerkleDropH20.InvalidProof.selector);
+        drop.claim(index, leaf, proof);
+        assertFalse(drop.isClaimed(index));
+        assertEq(drop.claimCount(), 0);
+    }
 
-        (address claimant,,) = drop.claimRecord(3);
-        assertEq(claimant, bob, "first claimant kept");
+    function testFuzz_claimRejectsRandomProofOnProductionRoot(uint256 index, bytes32 leaf, bytes32[] calldata proof)
+        public
+    {
+        vm.warp(UNLOCK_AT);
+        // Empty proofs are refused outright; a random sibling list cannot hash to the fixed root.
+        vm.expectRevert(TimeLockMerkleDropH20.InvalidProof.selector);
+        drop.claim(index, leaf, proof);
+        assertEq(drop.claimCount(), 0);
+    }
+
+    // ------------------------------------------------------------------ timestamps beyond uint64
+
+    /// @dev Not reachable on a real chain (block headers carry 64-bit timestamps); pinned so the
+    ///      write paths agree with isWindowOpen() and the brief for every uint256 timestamp.
+    function test_claimStaysExpiredWhenTimestampWrapsUint64() public {
+        bytes32[] memory proof = new bytes32[](1);
+        uint256[3] memory wrapped =
+            [uint256(type(uint64).max) + 1 + UNLOCK_AT, uint256(type(uint64).max) + 1, type(uint256).max];
+        for (uint256 i; i < wrapped.length; ++i) {
+            vm.warp(wrapped[i]);
+            assertFalse(drop.isWindowOpen());
+            vm.expectRevert(
+                abi.encodeWithSelector(TimeLockMerkleDropH20.DropExpired.selector, EXPIRES_AT, type(uint64).max)
+            );
+            drop.claim(5, ROOT, proof);
+        }
+    }
+
+    function test_sweepStaysOpenWhenTimestampWrapsUint64() public {
+        _fund(1 ether);
+        vm.warp(uint256(type(uint64).max) + 1); // truncates to 0
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(alice));
+        assertEq(alice.balance, 1 ether);
+    }
+
+    function testFuzz_timeGatesAgreeWithWindowViewForAnyTimestamp(uint256 ts) public {
+        _fund(1 ether);
+        vm.warp(ts);
+        bool open = ts >= UNLOCK_AT && ts < EXPIRES_AT;
+        assertEq(drop.isWindowOpen(), open);
+
+        // claim: outside the window the time error wins; inside it the (bogus) proof is reached.
+        bytes32[] memory proof = new bytes32[](1);
+        (bool ok, bytes memory err) =
+            address(drop).call(abi.encodeCall(TimeLockMerkleDropH20.claim, (0, bytes32(0), proof)));
+        assertFalse(ok);
+        bytes4 expected = ts < UNLOCK_AT
+            ? TimeLockMerkleDropH20.NotYetUnlocked.selector
+            : ts >= EXPIRES_AT
+                ? TimeLockMerkleDropH20.DropExpired.selector
+                : TimeLockMerkleDropH20.InvalidProof.selector;
+        assertEq(bytes4(err), expected);
+
+        // sweep: strictly from EXPIRES_AT on.
+        vm.prank(OWNER);
+        (ok,) = address(drop).call(abi.encodeCall(TimeLockMerkleDropH20.sweepAfterExpiry, (payable(alice))));
+        assertEq(ok, ts >= EXPIRES_AT);
+        assertEq(alice.balance, ts >= EXPIRES_AT ? 1 ether : 0);
     }
 
     function test_unclaimedRecordIsEmpty() public view {
@@ -308,6 +377,21 @@ contract TimeLockMerkleDropH20Test is Test {
         vm.prank(OWNER);
         vm.expectRevert(TimeLockMerkleDropH20.ZeroAddress.selector);
         drop.sweepAfterExpiry(payable(address(0)));
+    }
+
+    /// @dev Sweeping to the vault itself would emit Swept for the full balance and move nothing.
+    function test_sweepRevertsWhenRecipientIsTheVault() public {
+        _fund(1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropH20.SweepToSelf.selector);
+        drop.sweepAfterExpiry(payable(address(drop)));
+        assertEq(address(drop).balance, 1 ether);
+
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(alice));
+        assertEq(alice.balance, 1 ether);
+        assertEq(address(drop).balance, 0);
     }
 
     function test_sweepRevertsWhenEmpty() public {
@@ -426,14 +510,32 @@ contract TimeLockMerkleDropH20Test is Test {
         drop.transferOwnership(alice);
     }
 
-    function test_renounceDisablesSweepForever() public {
+    /// @dev Renouncing would remove the vault's only ETH exit while receive() keeps accepting ETH.
+    function test_renounceOwnershipIsDisabled() public {
         _fund(1 ether);
         vm.prank(OWNER);
+        vm.expectRevert(TimeLockMerkleDropH20.RenounceDisabled.selector);
         drop.renounceOwnership();
-        assertEq(drop.owner(), address(0));
+        vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropH20.RenounceDisabled.selector);
+        drop.renounceOwnership();
+        assertEq(drop.owner(), OWNER, "owner kept");
+
+        // The exit still works for the owner after expiry.
         vm.warp(EXPIRES_AT);
         vm.prank(OWNER);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, OWNER));
         drop.sweepAfterExpiry(payable(alice));
+        assertEq(alice.balance, 1 ether);
+    }
+
+    function test_renounceStaysDisabledAfterHandover() public {
+        vm.prank(OWNER);
+        drop.transferOwnership(alice);
+        vm.prank(alice);
+        drop.acceptOwnership();
+        vm.prank(alice);
+        vm.expectRevert(TimeLockMerkleDropH20.RenounceDisabled.selector);
+        drop.renounceOwnership();
+        assertEq(drop.owner(), alice);
     }
 }

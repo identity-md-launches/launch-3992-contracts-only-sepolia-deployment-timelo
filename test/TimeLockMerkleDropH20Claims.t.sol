@@ -93,6 +93,14 @@ contract TimeLockMerkleDropH20ClaimsTest is Test {
         assertEq(claimant, accounts[5]);
         assertEq(leaf, leaves[5]);
         assertEq(claimedAt, EXPIRES_AT - 1);
+
+        // Duplicate in the last second of the window is refused and the first record is kept.
+        vm.prank(accounts[6]);
+        vm.expectRevert(abi.encodeWithSelector(TimeLockMerkleDropH20.AlreadyClaimed.selector, 5));
+        drop.claim(5, leaves[6], _proof(6));
+        (claimant,,) = drop.claimRecord(5);
+        assertEq(claimant, accounts[5], "first claimant kept");
+        assertEq(drop.claimCount(), 1);
     }
 
     function test_duplicateClaimReverts() public {
@@ -157,6 +165,87 @@ contract TimeLockMerkleDropH20ClaimsTest is Test {
 
         assertFalse(drop.isClaimed(1));
         assertEq(drop.claimCount(), 0);
+    }
+
+    /// @dev The root of the known tree with an empty proof passes MerkleProof.verify but is refused.
+    function test_rootAsLeafWithEmptyProofReverts() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory empty;
+        assertTrue(drop.verifyLeaf(root, empty));
+        for (uint256 i; i < LEAF_COUNT + 2; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH20.InvalidProof.selector);
+            drop.claim(i, root, empty);
+            assertFalse(drop.isClaimed(i));
+        }
+        assertEq(drop.claimCount(), 0);
+    }
+
+    /// @dev Consequence of refusing empty proofs: a tree with a single leaf (leaf == root) can never be
+    ///      claimed. The production tree must have at least two leaves (see README).
+    function test_singleLeafTreeIsNotClaimable() public {
+        bytes32 only = keccak256("the only leaf");
+        bytes32[] memory single = new bytes32[](1);
+        single[0] = only;
+        TimeLockMerkleDropH20Harness d = new TimeLockMerkleDropH20Harness(single.root());
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory proof = single.proof(0);
+        assertEq(proof.length, 0);
+        assertTrue(d.verifyLeaf(only, proof));
+        vm.expectRevert(TimeLockMerkleDropH20.InvalidProof.selector);
+        d.claim(0, only, proof);
+        assertEq(d.claimCount(), 0);
+    }
+
+    // ------------------------------------------------------------------ documented bearer-leaf property
+
+    /// @dev Pins what the brief specifies and the README documents: the leaf is verified as given and
+    ///      is bound to neither index nor caller. Any holder of a valid (leaf, proof) may record it at
+    ///      any unclaimed index, and the first submitter becomes the claimant. If the requester asks
+    ///      for on-chain binding, this is the test that changes.
+    function test_documentedProperty_leafIsABearerCredentialNotBoundToIndexOrCaller() public {
+        vm.warp(UNLOCK_AT);
+        address copier = makeAddr("copier");
+
+        // Someone other than the intended account submits leaf 0 first.
+        vm.prank(copier);
+        drop.claim(0, leaves[0], _proof(0));
+        (address claimant, bytes32 leaf,) = drop.claimRecord(0);
+        assertEq(claimant, copier);
+        assertEq(leaf, leaves[0]);
+
+        // The intended account is refused at that index but can record the same leaf elsewhere.
+        vm.prank(accounts[0]);
+        vm.expectRevert(abi.encodeWithSelector(TimeLockMerkleDropH20.AlreadyClaimed.selector, 0));
+        drop.claim(0, leaves[0], _proof(0));
+        vm.prank(accounts[0]);
+        drop.claim(1000, leaves[0], _proof(0));
+        (claimant, leaf,) = drop.claimRecord(1000);
+        assertEq(claimant, accounts[0]);
+        assertEq(leaf, leaves[0]);
+
+        // claimCount counts indices, not leaves.
+        assertEq(drop.claimCount(), 2);
+    }
+
+    /// @dev Also documented: the contract does not hash the leaf, so an interior node with the rest of
+    ///      the path verifies like a leaf. The indexer must compare the stored leaf with the published
+    ///      leaf set.
+    function test_documentedProperty_interiorNodeVerifiesWithShorterProof() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory full = _proof(0);
+        bytes32 node = keccak256(leaves[0] < full[0] ? abi.encode(leaves[0], full[0]) : abi.encode(full[0], leaves[0]));
+        bytes32[] memory rest = new bytes32[](full.length - 1);
+        for (uint256 i; i < rest.length; ++i) {
+            rest[i] = full[i + 1];
+        }
+        assertGt(rest.length, 0, "still a non-empty proof");
+        assertTrue(drop.verifyLeaf(node, rest));
+        drop.claim(77, node, rest);
+        (, bytes32 stored,) = drop.claimRecord(77);
+        assertEq(stored, node);
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            assertTrue(stored != leaves[i], "an indexer holding the leaf set can tell it is not a leaf");
+        }
     }
 
     // ------------------------------------------------------------------ full window run
@@ -235,6 +324,27 @@ contract TimeLockMerkleDropH20ClaimsTest is Test {
         }
     }
 
+    /// @dev Same as above over the whole uint256 range, including timestamps that wrap uint64 back
+    ///      into the window (never reachable on a real chain, pinned for agreement with the brief).
+    function testFuzz_claimAcceptedOnlyInsideWindowForAnyTimestamp(uint256 ts, bool wrapIntoWindow, uint8 leafSeed)
+        public
+    {
+        if (wrapIntoWindow) {
+            ts = (uint256(type(uint64).max) + 1) * (1 + (ts % 1024)) + UNLOCK_AT + (ts % 86_400);
+        }
+        uint256 i = uint256(leafSeed) % LEAF_COUNT;
+        vm.warp(ts);
+        bool open = ts >= UNLOCK_AT && ts < EXPIRES_AT;
+        assertEq(drop.isWindowOpen(), open);
+        (bool ok,) = address(drop).call(abi.encodeCall(TimeLockMerkleDropH20.claim, (i, leaves[i], _proof(i))));
+        assertEq(ok, open);
+        assertEq(drop.isClaimed(i), open);
+        if (open) {
+            (,, uint64 claimedAt) = drop.claimRecord(i);
+            assertEq(claimedAt, ts);
+        }
+    }
+
     function testFuzz_windowInteriorAlwaysAccepts(uint32 offset, uint8 leafSeed) public {
         uint64 ts = UNLOCK_AT + (uint64(offset) % 86_400); // [UNLOCK_AT, EXPIRES_AT - 1]
         uint256 i = uint256(leafSeed) % LEAF_COUNT;
@@ -257,7 +367,7 @@ contract TimeLockMerkleDropH20ClaimsTest is Test {
     }
 
     function testFuzz_treeOfAnySizeVerifiesAllLeaves(uint8 sizeSeed) public {
-        uint256 n = 1 + uint256(sizeSeed) % 64;
+        uint256 n = 2 + uint256(sizeSeed) % 63; // a one-leaf tree has an empty proof and is not claimable
         bytes32[] memory l = new bytes32[](n);
         for (uint256 i; i < n; ++i) {
             l[i] = keccak256(abi.encode("leaf", sizeSeed, i));
