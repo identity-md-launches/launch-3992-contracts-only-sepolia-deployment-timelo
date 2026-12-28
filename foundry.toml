@@ -1,0 +1,35 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+test = "test"
+script = "script"
+# Pinned by version only. The protected floor tests are written for exactly 0.8.26 and the
+# contract is written for the 0.8.24 feature set (pragma ^0.8.24), so both compile here.
+solc = "0.8.26"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+via_ir = false
+# The launch compares deployed bytes without a metadata hash.
+bytecode_hash = "none"
+ffi = false
+fs_permissions = []
+# Hour 20 of 24: 2026-12-31T13:00:00Z .. 2027-01-01T13:00:00Z, shown so the constants in the
+# contract can be checked against the brief without opening the source.
+# UNLOCK_AT = 1798722000, EXPIRES_AT = 1798808400
+
+[fuzz]
+runs = 512
+max_test_rejects = 65536
+
+[invariant]
+runs = 64
+depth = 32
+fail_on_revert = false
+
+[fmt]
+line_length = 120
+tab_width = 4
+bracket_spacing = false
+int_types = "long"
