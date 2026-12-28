@@ -1,0 +1,10 @@
+{
+  "kind": "evm_contracts",
+  "contracts": [
+    {
+      "contract": "TimeLockMerkleDropH20",
+      "constructorArgs": []
+    }
+  ],
+  "notes": "Single standalone Sepolia application for Hour 20 of the cee.wtf Secret Santa (#simsanta) Time-Lock Merkle Drop: Fourth Inversion Identity: Four Rotations Return Home. The constructor takes no arguments, performs no timestamp check and sets the initial owner to the baked-in address 0x293a101C65A367263141E0F354f1c6fCD190CEf3. Constants: DROP_HOUR=20; UNLOCK_AT=1798722000; EXPIRES_AT=1798808400; MERKLE_ROOT=0xd6eaf8d2ae46faa767fe2d207e521857f598af24b0fc3979da7c368142b8d74a. The claim window is 86400 seconds, inclusive at unlock and exclusive at expiry. This non-token claim vault reports symbol TLMD20 and totalSupply 0, records claims in a packed bitmap and claim records, and emits DropClaimed. No minting, protocol token, fees, pausing or upgrade mechanism. Optional native ETH can be swept only by the owner after expiry, with ReentrancyGuard protection. Inherited Ownable2Step also permits ownership handover and renunciation. No deployment funding or initialization calls are required. The accepted source uses pragma ^0.8.24; the existing build configuration pins compiler 0.8.26."
+}
