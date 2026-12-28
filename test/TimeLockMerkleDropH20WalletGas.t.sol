@@ -2,17 +2,24 @@
 pragma solidity ^0.8.24;
 
 import {TimeLockMerkleDropH20} from "src/TimeLockMerkleDropH20.sol";
+import {TimeLockMerkleDropH20Harness} from "./harness/TimeLockMerkleDropH20Harness.sol";
+import {KnownDropTree} from "./utils/KnownDropTree.sol";
 import {WalletGas} from "./utils/WalletGas.sol";
 import {RecordingSweepReceiver, RefundingSweepOwner} from "./utils/SweepActors.sol";
 
 /// @notice Wallet-estimate gas and generous gas must produce the same outcomes and logs.
+/// @dev The harness changes only the root, so that claims with a real, non-empty proof can succeed.
 contract TimeLockMerkleDropH20WalletGasTest is WalletGas {
     TimeLockMerkleDropH20 internal drop;
     address internal owner;
     address internal claimant;
+    bytes32 internal validLeaf;
+    bytes32[] internal validProof;
 
     function setUp() public {
-        drop = new TimeLockMerkleDropH20();
+        drop = new TimeLockMerkleDropH20Harness(KnownDropTree.root());
+        validLeaf = KnownDropTree.leaf(0);
+        validProof = KnownDropTree.proof(0);
         owner = drop.owner();
         claimant = makeAddr("wallet-gas-claimant");
     }
@@ -51,18 +58,15 @@ contract TimeLockMerkleDropH20WalletGasTest is WalletGas {
 
     function test_walletGasFirstClaim() public {
         vm.warp(drop.UNLOCK_AT());
-        assertSameAtWalletGas(
-            claimant, address(drop), abi.encodeCall(drop.claim, (255, drop.MERKLE_ROOT(), new bytes32[](0)))
-        );
+        assertSameAtWalletGas(claimant, address(drop), abi.encodeCall(drop.claim, (255, validLeaf, validProof)));
         assertFalse(drop.isClaimed(255));
         assertEq(drop.claimCount(), 0);
     }
 
     function test_walletGasClaimInExistingBitmapWord() public {
         vm.warp(drop.UNLOCK_AT());
-        bytes32 root = drop.MERKLE_ROOT();
-        drop.claim(254, root, new bytes32[](0));
-        assertSameAtWalletGas(claimant, address(drop), abi.encodeCall(drop.claim, (255, root, new bytes32[](0))));
+        drop.claim(254, validLeaf, validProof);
+        assertSameAtWalletGas(claimant, address(drop), abi.encodeCall(drop.claim, (255, validLeaf, validProof)));
         assertTrue(drop.isClaimed(254));
         assertFalse(drop.isClaimed(255));
         assertEq(drop.claimCount(), 1);
@@ -70,9 +74,8 @@ contract TimeLockMerkleDropH20WalletGasTest is WalletGas {
 
     function test_walletGasClaimInNewBitmapWord() public {
         vm.warp(drop.EXPIRES_AT() - 1);
-        bytes32 root = drop.MERKLE_ROOT();
-        drop.claim(255, root, new bytes32[](0));
-        assertSameAtWalletGas(claimant, address(drop), abi.encodeCall(drop.claim, (256, root, new bytes32[](0))));
+        drop.claim(255, validLeaf, validProof);
+        assertSameAtWalletGas(claimant, address(drop), abi.encodeCall(drop.claim, (256, validLeaf, validProof)));
         assertFalse(drop.isClaimed(256));
         assertEq(drop.claimCount(), 1);
     }

@@ -1,8 +1,8 @@
 # TimeLockMerkleDropH20 test coverage
 
 This contribution extends the accepted tests without changing the application, deployment script,
-dependencies, or Foundry configuration. New tests deploy the production `TimeLockMerkleDropH20`
-directly. The existing known-tree tests continue to use their explicitly identified root-only harness.
+dependencies, or Foundry configuration. Constructor tests deploy the production contract. Tests that
+need a claim to succeed use the existing harness, which overrides only the Merkle root.
 
 ## Run
 
@@ -30,8 +30,9 @@ does not remove any required test source. Inline settings change only run counts
 | --- | --- |
 | `TimeLockMerkleDropH20Adversarial.t.sol` | Full-width constructor timestamps; exact event ABI; all 256 bitmap bits; adjacent words and large indices; failed-claim rollback; duplicate and expiry precedence; nonpayable claims and zero payouts; sweep conservation; forced ETH and one wei; rejected-recipient recovery; sender versus origin; pending-owner permissions; claim persistence after sweeping; reentrancy with an authorized callback and a refunded balance. |
 | `TimeLockMerkleDropH20Invariant.t.sol` | Four invariants checked across random call sequences, plus a deterministic sequence demonstrating that the handler reaches successful and failing operations. |
-| `handlers/TimeLockMerkleDropH20Handler.sol` | Three claimant/donor actors; two accepting recipients and a rejecting recipient; ordinary and forced deposits; claims; monotonic time; owner and unauthorized sweeps; ownership nomination, acceptance, and renunciation. |
+| `handlers/TimeLockMerkleDropH20Handler.sol` | Three claimant/donor actors; two accepting recipients and a rejecting recipient; ordinary and forced deposits; claims; monotonic time; owner and unauthorized sweeps; ownership nomination, acceptance, and refused renunciation. |
 | `TimeLockMerkleDropH20WalletGas.t.sol` | Supplied wallet-gas helper applied to three sweep scenarios and three claim storage states. |
+| `utils/KnownDropTree.sol` | Five-leaf public tree used for successful claims. |
 | `utils/WalletGas.sol` | Complete helper copied from the supplied Foundry reference. |
 | `utils/SweepActors.sol` | Storage-writing/rejecting recipient, refunding reentrant owner, and constructor-only forced-ETH fixture. These are test contracts, not deployed applications. |
 
@@ -43,11 +44,11 @@ coverage map; no separate agents or external analysis service were used.
 
 | Discovery pass | Property | Basis and test location |
 | --- | --- | --- |
-| Conservation | Vault ETH plus cumulative sweeps equals cumulative deposits; each recipient receives exactly the modeled payment; `claimCount` equals distinct successful indices. | Exact accounting identities over `receive()` (source line 120), `claim()` (134), and `sweepAfterExpiry()` (158). Checked by the ETH and claim-record invariants. |
-| Round trips and narrowing | Repeated deposit/sweep cycles transfer every wei, including one wei and forced ETH; constructor deployment accepts full-width timestamps. Narrowing time before comparison must not alter expiry semantics. | Zero-fee whole-balance sweep in the brief, source lines 159–167; time cast at lines 135 and 159. Amount and constructor fuzz tests pass; the timestamp-wrap mismatch is reported separately. There are no shares, prices, or rounding conversions to invent tests for. |
-| State transitions | Claim flags never clear; records keep the first claimant/time; failed calls do not consume indices; count equals the independent record model; expiry precedes duplicate/proof checks. | Brief's claim order and one claim per index, source lines 135–148 and 190–200. Unit, fuzz, and record/model invariants. |
-| Adversarial flows | Unauthorized/pending owners cannot sweep; refused transfers preserve funds and permit a later retry; a reentrant owner cannot sweep a refunded wei; the guard resets after success or revert. | Owner-only guarded sweep, source lines 158–167. Exact revert data, callback state, balances, and recovery are asserted. |
-| Protocol type | The claim vault remains a non-token with zero supply and fixed metadata; no funds leave before expiry; the window does not reopen as modeled time advances. | Brief's non-token, fixed-window guarantees; source lines 174–186. Metadata/window and ETH invariants, plus nonpayable/zero-payout tests. |
+| Conservation | Vault ETH plus cumulative sweeps equals cumulative deposits; each recipient receives exactly the modeled payment; `claimCount` equals distinct successful indices. | Exact accounting identities over `receive()`, `claim()`, and `sweepAfterExpiry()`. Checked by the ETH and claim-record invariants. |
+| Round trips and narrowing | Repeated deposit/sweep cycles transfer every wei, including one wei and forced ETH; constructor deployment accepts full-width timestamps. Narrowing time before comparison must not alter expiry semantics. | Zero-fee whole-balance sweep in the brief; `_now64()` in the source. Amount, sweep-time and constructor fuzz tests use the full timestamp range. There are no shares, prices, or rounding conversions to invent tests for. |
+| State transitions | Claim flags never clear; records keep the first claimant/time; failed calls do not consume indices; count equals the independent record model; expiry precedes duplicate/proof checks. | Brief's claim order and one claim per index; `claim()`, `isClaimed()` and `claimRecord()`. Unit, fuzz, and record/model invariants. |
+| Adversarial flows | Unauthorized/pending owners cannot sweep; refused transfers preserve funds and permit a later retry; a reentrant owner cannot sweep a refunded wei; the guard resets after success or revert. | Owner-only guarded `sweepAfterExpiry()`. Exact revert data, callback state, balances, and recovery are asserted. |
+| Protocol type | The claim vault remains a non-token with zero supply and fixed metadata; no funds leave before expiry; the window does not reopen as modeled time advances. | Brief's non-token, fixed-window guarantees; the view functions. Metadata/window and ETH invariants, plus nonpayable/zero-payout tests. |
 
 The handler uses independent records rather than reimplementing the bitmap. Its 18 tracked indices
 cover zero, same-word neighbors, the 255/256 and 511/512 boundaries, large words, and `uint256.max`.
@@ -62,8 +63,10 @@ checks counters for successful claims/sweeps, rejected calls, forced/ordinary de
 Random sequences are not required to perform an arbitrary minimum number of successful actions.
 
 Time in the invariant campaign advances monotonically from two seconds before unlock through up to
-30 days after expiry, with explicit boundary choices. Ownership renunciation is included; its
-documented loss of sweep permission is modeled, not mistaken for a promise of sweep liveness.
+30 days after expiry, with explicit boundary choices. Renouncing ownership is attempted by the owner and
+by others; it must always revert, keep any pending nomination, and leave the ETH recoverable. Invalid
+claims try a zero leaf, another leaf's proof, a real leaf with no proof, and the public root with no proof.
+Invalid sweeps try the zero address, the vault itself, and a recipient that refuses ETH.
 
 ## Wallet gas and reentrancy
 
@@ -77,29 +80,21 @@ ownership acquired through the real two-step API and puts ETH back before attemp
 neither an authorization error nor an empty balance can hide a missing guard. A bubbled rejection
 must roll back the entire transfer; a later ordinary sweep must still work.
 
-## Finding and limitations
+## Findings and limitations
 
-`.imd-findings.json` contains one low-severity timestamp-range finding with the complete self-contained
-Foundry proof. `findings.json` in this test directory preserves the same report within the submitted
-test paths. The root report is explicitly requested by the assignment; the application remains unchanged.
-The proof was run from `test/scratch/TimestampWidthProof.t.sol` and both tests failed as expected:
+No finding is open. The earlier low-severity timestamp finding (narrowing `block.timestamp` to `uint64`
+before comparing it) is fixed: time checks now saturate. Its report was removed from this directory, and
+`testFuzz_claimAcceptedOnlyInsideWindowForAnyTimestamp`, `test_claimStaysExpiredWhenTimestampWrapsUint64`
+and `test_sweepStaysOpenWhenTimestampWrapsUint64` keep it covered.
 
-- At `(uint256(1) << 64) + 1798722000`, `isWindowOpen()` is false but a valid claim succeeds instead of
-  reverting `DropExpired`.
-- At `uint256(1) << 64`, an owner sweep of a funded vault reverts `NotYetExpired(1798808400, 0)`.
+The production leaves and proofs were not supplied, and the vault refuses empty proofs, so no test here
+makes a successful claim against the production `MERKLE_ROOT`. Successful claims use
+`TimeLockMerkleDropH20Harness`, which overrides only the root, with the public trees in the tests. On the
+production root the tests cover rejection only. A production tree with a single leaf could never be claimed.
 
-Both follow from converting `block.timestamp` to `uint64` before comparing it. These are extremely
-remote timestamps, not a practical present-day Sepolia exploit. The passing suite does not assert
-that the wrapped behavior is correct. The failing file is embedded in the JSON report, not included
-as an active test in the submitted suite. To reproduce it, save the report's `proof` string as a
-scratch `.t.sol` file and run `forge test --match-path` on that file. Remove it afterward when running
-the passing regression suite.
-
-The production Merkle leaf/proof dataset was not supplied. Production success tests use the exact
-specified OpenZeppelin identity `verify([], MERKLE_ROOT, MERKLE_ROOT) == true`; they do not claim to
-authenticate a real recipient or prove off-chain index/leaf binding. Existing multi-level proof tests
-use the known-tree harness. No private-tree data, deployment results, or chain observations were
-fabricated. This is a local test contribution, not a Sepolia deployment.
+The brief does not bind a leaf to an index or a caller. One valid proof can therefore be used at any number
+of unclaimed indices, by anyone who has seen it. The contract's README lists this as an open decision;
+`test_documentedProperty_*` records it and does not claim that it is desirable.
 
 `selfdestruct` is used only in the forced-ETH test fixture's constructor, in the same transaction that
 creates it. Its compiler deprecation warning is expected; it does not add that opcode to the application.

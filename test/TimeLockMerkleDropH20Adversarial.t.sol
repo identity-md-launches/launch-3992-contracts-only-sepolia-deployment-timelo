@@ -6,10 +6,13 @@ import {Vm} from "forge-std/Vm.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {TimeLockMerkleDropH20} from "src/TimeLockMerkleDropH20.sol";
+import {TimeLockMerkleDropH20Harness} from "./harness/TimeLockMerkleDropH20Harness.sol";
+import {KnownDropTree} from "./utils/KnownDropTree.sol";
 import {RecordingSweepReceiver, RefundingSweepOwner, ForcedEther} from "./utils/SweepActors.sol";
 
-/// @notice Additional failure paths and properties of the unchanged production contract.
-/// @dev ROOT + an empty proof is the specified OZ verify identity, not a private-tree fixture.
+/// @notice Additional failure paths and properties of the vault.
+/// @dev Constructor tests deploy the production contract. The rest use the harness, which changes only
+///      the root: the vault refuses empty proofs and the production leaves were not supplied.
 /// forge-config: default.fuzz.runs = 1000
 contract TimeLockMerkleDropH20AdversarialTest is Test {
     uint64 internal constant UNLOCK = 1_798_722_000;
@@ -17,12 +20,16 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
     bytes32 internal constant ROOT = 0xd6eaf8d2ae46faa767fe2d207e521857f598af24b0fc3979da7c368142b8d74a;
 
     TimeLockMerkleDropH20 internal drop;
+    bytes32 internal validLeaf;
+    bytes32[] internal validProof;
     address internal alice;
     address internal bob;
     address internal owner;
 
     function setUp() public {
-        drop = new TimeLockMerkleDropH20();
+        drop = new TimeLockMerkleDropH20Harness(KnownDropTree.root());
+        validLeaf = KnownDropTree.leaf(0);
+        validProof = KnownDropTree.proof(0);
         alice = makeAddr("additional-claimant");
         bob = makeAddr("additional-observer");
         owner = drop.owner();
@@ -51,7 +58,7 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
         vm.warp(EXPIRY - 1);
         vm.recordLogs();
         vm.prank(alice, bob);
-        drop.claim(type(uint256).max, ROOT, new bytes32[](0));
+        drop.claim(type(uint256).max, validLeaf, validProof);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(logs.length, 1);
         assertEq(logs[0].emitter, address(drop));
@@ -60,20 +67,20 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
         assertEq(logs[0].topics[1], bytes32(uint256(20)));
         assertEq(logs[0].topics[2], bytes32(type(uint256).max));
         assertEq(logs[0].topics[3], bytes32(uint256(uint160(alice))));
-        assertEq(logs[0].data, abi.encode(ROOT, uint64(EXPIRY - 1)));
-        _assertRecord(type(uint256).max, alice, ROOT, EXPIRY - 1);
+        assertEq(logs[0].data, abi.encode(validLeaf, uint64(EXPIRY - 1)));
+        _assertRecord(type(uint256).max, alice, validLeaf, EXPIRY - 1);
     }
 
     function test_all256BitsOfOneWordRemainSet() public {
         vm.warp(UNLOCK);
-        bytes32[] memory proof = new bytes32[](0);
+        bytes32[] memory proof = validProof;
         for (uint256 i; i < 256; ++i) {
             vm.prank(alice);
-            drop.claim(i, ROOT, proof);
+            drop.claim(i, validLeaf, proof);
         }
         for (uint256 i; i < 256; ++i) {
             assertTrue(drop.isClaimed(i), "setting a later bit must preserve earlier bits");
-            _assertRecord(i, alice, ROOT, UNLOCK);
+            _assertRecord(i, alice, validLeaf, UNLOCK);
         }
         assertEq(drop.claimCount(), 256);
         assertFalse(drop.isClaimed(256));
@@ -86,19 +93,19 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
         uint256 otherWord = index ^ 256;
         vm.warp(timestamp);
         vm.prank(alice);
-        drop.claim(index, ROOT, new bytes32[](0));
+        drop.claim(index, validLeaf, validProof);
         _assertRecord(neighbor, address(0), bytes32(0), 0);
         _assertRecord(otherWord, address(0), bytes32(0), 0);
         assertFalse(drop.isClaimed(neighbor));
         assertFalse(drop.isClaimed(otherWord));
 
         vm.prank(bob);
-        drop.claim(neighbor, ROOT, new bytes32[](0));
+        drop.claim(neighbor, validLeaf, validProof);
         vm.prank(owner);
-        drop.claim(otherWord, ROOT, new bytes32[](0));
-        _assertRecord(index, alice, ROOT, timestamp);
-        _assertRecord(neighbor, bob, ROOT, timestamp);
-        _assertRecord(otherWord, owner, ROOT, timestamp);
+        drop.claim(otherWord, validLeaf, validProof);
+        _assertRecord(index, alice, validLeaf, timestamp);
+        _assertRecord(neighbor, bob, validLeaf, timestamp);
+        _assertRecord(otherWord, owner, validLeaf, timestamp);
         assertTrue(drop.isClaimed(index));
         assertTrue(drop.isClaimed(neighbor));
         assertTrue(drop.isClaimed(otherWord));
@@ -106,12 +113,12 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
     }
 
     function testFuzz_badProofCannotChangeRecordCountOrETH(uint256 index, bytes32 badLeaf, uint96 funding) public {
-        if (badLeaf == ROOT) badLeaf = bytes32(uint256(ROOT) ^ 1);
+        if (badLeaf == validLeaf) badLeaf = bytes32(uint256(validLeaf) ^ 1);
         _fund(funding);
         vm.warp(UNLOCK);
         vm.prank(alice);
         vm.expectRevert(TimeLockMerkleDropH20.InvalidProof.selector);
-        drop.claim(index, badLeaf, new bytes32[](0));
+        drop.claim(index, badLeaf, validProof);
         assertEq(address(drop).balance, funding);
         assertFalse(drop.isClaimed(index));
         _assertRecord(index, address(0), bytes32(0), 0);
@@ -119,8 +126,8 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
 
         // A rejected attempt must not consume the index.
         vm.prank(bob);
-        drop.claim(index, ROOT, new bytes32[](0));
-        _assertRecord(index, bob, ROOT, UNLOCK);
+        drop.claim(index, validLeaf, validProof);
+        _assertRecord(index, bob, validLeaf, UNLOCK);
         assertEq(drop.claimCount(), 1);
         assertEq(address(drop).balance, funding);
     }
@@ -128,38 +135,38 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
     function testFuzz_duplicateCannotOverwriteOriginalRecord(uint256 index, uint256 laterSeed) public {
         vm.warp(UNLOCK);
         vm.prank(alice);
-        drop.claim(index, ROOT, new bytes32[](0));
+        drop.claim(index, validLeaf, validProof);
         vm.warp(bound(laterSeed, UNLOCK, EXPIRY - 1));
         vm.prank(bob);
         vm.expectRevert(abi.encodeWithSelector(TimeLockMerkleDropH20.AlreadyClaimed.selector, index));
-        drop.claim(index, bytes32(0), new bytes32[](0));
-        _assertRecord(index, alice, ROOT, UNLOCK);
+        drop.claim(index, bytes32(0), validProof);
+        _assertRecord(index, alice, validLeaf, UNLOCK);
         assertEq(drop.claimCount(), 1);
     }
 
     function test_expiryTakesPrecedenceOverDuplicateAndBadProof() public {
         vm.warp(UNLOCK);
         vm.prank(alice);
-        drop.claim(255, ROOT, new bytes32[](0));
+        drop.claim(255, validLeaf, validProof);
         vm.warp(EXPIRY);
         vm.expectRevert(abi.encodeWithSelector(TimeLockMerkleDropH20.DropExpired.selector, EXPIRY, EXPIRY));
-        drop.claim(255, bytes32(0), new bytes32[](0));
-        _assertRecord(255, alice, ROOT, UNLOCK);
+        drop.claim(255, bytes32(0), validProof);
+        _assertRecord(255, alice, validLeaf, UNLOCK);
         assertEq(drop.claimCount(), 1);
     }
 
     function test_proofViewIsIndependentOfTimeAndClaimStatus() public {
-        bytes32[] memory proof = new bytes32[](0);
+        bytes32[] memory proof = validProof;
         vm.warp(0);
-        assertTrue(drop.verifyLeaf(ROOT, proof));
+        assertTrue(drop.verifyLeaf(validLeaf, proof));
         vm.warp(UNLOCK);
         vm.prank(alice);
-        drop.claim(0, ROOT, proof);
-        assertTrue(drop.verifyLeaf(ROOT, proof));
+        drop.claim(0, validLeaf, proof);
+        assertTrue(drop.verifyLeaf(validLeaf, proof));
         vm.warp(EXPIRY);
-        assertTrue(drop.verifyLeaf(ROOT, proof));
+        assertTrue(drop.verifyLeaf(validLeaf, proof));
         assertFalse(drop.verifyLeaf(bytes32(0), proof));
-        _assertRecord(0, alice, ROOT, UNLOCK);
+        _assertRecord(0, alice, validLeaf, UNLOCK);
         assertEq(drop.claimCount(), 1);
     }
 
@@ -168,12 +175,12 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
         vm.deal(alice, 1 ether);
         vm.warp(UNLOCK);
         vm.prank(alice);
-        (bool ok,) = address(drop).call{value: 1}(abi.encodeCall(drop.claim, (1, ROOT, new bytes32[](0))));
+        (bool ok,) = address(drop).call{value: 1}(abi.encodeCall(drop.claim, (1, validLeaf, validProof)));
         assertFalse(ok, "claims are nonpayable");
         assertFalse(drop.isClaimed(1));
         assertEq(alice.balance, 1 ether);
         vm.prank(alice);
-        drop.claim(1, ROOT, new bytes32[](0));
+        drop.claim(1, validLeaf, validProof);
         assertEq(alice.balance, 1 ether, "claim has zero native payout or fee");
         assertEq(address(drop).balance, 3 ether);
         assertEq(drop.totalSupply(), 0);
@@ -195,7 +202,7 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
         uint256 amount = bound(uint256(funding), 1, type(uint96).max);
         RecordingSweepReceiver receiver = new RecordingSweepReceiver();
         _fund(amount);
-        vm.warp(bound(laterSeed, EXPIRY, type(uint64).max));
+        vm.warp(bound(laterSeed, EXPIRY, type(uint256).max));
         vm.prank(owner);
         drop.sweepAfterExpiry(payable(address(receiver)));
         assertEq(address(drop).balance, 0);
@@ -286,16 +293,16 @@ contract TimeLockMerkleDropH20AdversarialTest is Test {
         _fund(1 ether);
         vm.warp(UNLOCK);
         vm.prank(alice);
-        drop.claim(256, ROOT, new bytes32[](0));
+        drop.claim(256, validLeaf, validProof);
         vm.warp(EXPIRY);
         vm.prank(owner);
         drop.sweepAfterExpiry(payable(bob));
         assertTrue(drop.isClaimed(256));
-        _assertRecord(256, alice, ROOT, UNLOCK);
+        _assertRecord(256, alice, validLeaf, UNLOCK);
         assertEq(drop.claimCount(), 1);
         assertFalse(drop.isWindowOpen());
         vm.expectRevert(abi.encodeWithSelector(TimeLockMerkleDropH20.DropExpired.selector, EXPIRY, EXPIRY));
-        drop.claim(257, ROOT, new bytes32[](0));
+        drop.claim(257, validLeaf, validProof);
         assertFalse(drop.isClaimed(257));
     }
 

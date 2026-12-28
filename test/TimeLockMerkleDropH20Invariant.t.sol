@@ -3,10 +3,13 @@ pragma solidity ^0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH20} from "src/TimeLockMerkleDropH20.sol";
+import {TimeLockMerkleDropH20Harness} from "./harness/TimeLockMerkleDropH20Harness.sol";
+import {KnownDropTree} from "./utils/KnownDropTree.sol";
 import {TimeLockMerkleDropH20Handler} from "./handlers/TimeLockMerkleDropH20Handler.sol";
 import {RecordingSweepReceiver} from "./utils/SweepActors.sol";
 
-/// @notice Stateful, multi-actor checks of the production deployment with an independent ghost ledger.
+/// @notice Stateful, multi-actor checks of the vault with an independent ghost ledger.
+/// @dev The harness changes only the root, so the handler can make claims that succeed.
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 128
 contract TimeLockMerkleDropH20InvariantTest is Test {
@@ -19,7 +22,7 @@ contract TimeLockMerkleDropH20InvariantTest is Test {
 
     function setUp() public {
         vm.warp(UNLOCK - 2);
-        drop = new TimeLockMerkleDropH20();
+        drop = new TimeLockMerkleDropH20Harness(KnownDropTree.root());
         handler = new TimeLockMerkleDropH20Handler(drop);
         bytes4[] memory selectors = new bytes4[](12);
         selectors[0] = handler.deposit.selector;
@@ -56,12 +59,13 @@ contract TimeLockMerkleDropH20InvariantTest is Test {
         uint256 counted;
         for (uint256 i; i < 18; ++i) {
             uint256 index = handler.indices(i);
-            (bool expectedClaimed, address expectedClaimant, uint64 expectedTime) = handler.expectedClaims(index);
+            (bool expectedClaimed, address expectedClaimant, uint64 expectedTime, bytes32 expectedLeaf) =
+                handler.expectedClaims(index);
             (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
             assertEq(drop.isClaimed(index), expectedClaimed, "independent indices must not alias");
             assertEq(claimant, expectedClaimant, "record must keep its original claimant");
             assertEq(claimedAt, expectedTime, "record must keep its original time");
-            assertEq(leaf, expectedClaimed ? ROOT : bytes32(0));
+            assertEq(leaf, expectedLeaf, "record must keep its original leaf");
             if (expectedClaimed) {
                 ++counted;
                 assertGe(claimedAt, UNLOCK);
@@ -77,10 +81,7 @@ contract TimeLockMerkleDropH20InvariantTest is Test {
         assertFalse(handler.violated(), "handler observed unexpected success, revert, return data or ETH change");
         assertEq(drop.owner(), handler.expectedOwner());
         assertEq(drop.pendingOwner(), handler.expectedPendingOwner());
-        if (handler.renounced()) {
-            assertEq(drop.owner(), address(0));
-            assertEq(drop.pendingOwner(), address(0));
-        }
+        assertNotEq(drop.owner(), address(0), "the only ETH exit must always have an owner");
     }
 
     function invariant_windowNeverReopensAndMetadataIsConstant() public view {
@@ -104,8 +105,11 @@ contract TimeLockMerkleDropH20InvariantTest is Test {
         handler.sweepOwner(0); // too early
         handler.advanceTime(2, 0); // exactly UNLOCK
         handler.claimValid(4, 0); // index 255
-        handler.claimInvalid(4, 1); // duplicate precedes proof
-        handler.claimInvalid(5, 1); // invalid proof
+        handler.claimInvalid(4, 1, 0); // duplicate precedes proof
+        handler.claimInvalid(5, 1, 0); // zero leaf
+        handler.claimInvalid(5, 1, 1); // another leaf's proof
+        handler.claimInvalid(5, 1, 2); // real leaf, empty proof
+        handler.claimInvalid(5, 1, 3); // root as leaf, empty proof
         handler.claimValid(5, 1); // index 256
         handler.advanceTime(3, 0); // EXPIRY - 1
         handler.claimValid(17, 2); // maximum index
@@ -113,8 +117,9 @@ contract TimeLockMerkleDropH20InvariantTest is Test {
         handler.advanceTime(4, 0); // exactly EXPIRY
         handler.claimValid(0, 0); // expired
         handler.sweepUnauthorized(0, 0);
-        handler.sweepInvalidRecipient(true);
-        handler.sweepInvalidRecipient(false);
+        handler.sweepInvalidRecipient(0); // zero address
+        handler.sweepInvalidRecipient(1); // the vault itself
+        handler.sweepInvalidRecipient(2); // refuses ETH
         handler.sweepOwner(0);
         handler.sweepOwner(0); // empty
         handler.forceDeposit(1);
@@ -122,14 +127,16 @@ contract TimeLockMerkleDropH20InvariantTest is Test {
         handler.acceptOwner(0, true);
         handler.sweepOwner(1);
         handler.deposit(2, 2);
-        handler.renounce(true);
-        handler.sweepOwner(0); // no one can sweep after renouncing
-        handler.nominateOwner(0, true); // no ownership resurrection
+        handler.nominateOwner(2, true);
+        handler.renounce(true); // refused, and must not clear the nomination
+        handler.renounce(false);
+        handler.sweepOwner(0); // later deposits are still recoverable
 
         assertEq(handler.successfulClaims(), 3);
-        assertEq(handler.rejectedClaims(), 4);
-        assertEq(handler.successfulSweeps(), 2);
+        assertEq(handler.rejectedClaims(), 7);
+        assertEq(handler.successfulSweeps(), 3);
         assertEq(handler.rejectedSweeps(), 7);
+        assertEq(handler.rejectedRenounces(), 2);
         assertEq(handler.handovers(), 1);
         assertEq(handler.ordinaryDeposits(), 2);
         assertEq(handler.forcedDeposits(), 1);

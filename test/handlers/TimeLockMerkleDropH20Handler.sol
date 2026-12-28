@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {TimeLockMerkleDropH20} from "src/TimeLockMerkleDropH20.sol";
+import {KnownDropTree} from "../utils/KnownDropTree.sol";
 import {RecordingSweepReceiver, ForcedEther} from "../utils/SweepActors.sol";
 
 /// @notice Independent model driven through public entry points only; no storage writes to the vault.
@@ -12,12 +13,12 @@ import {RecordingSweepReceiver, ForcedEther} from "../utils/SweepActors.sol";
 contract TimeLockMerkleDropH20Handler is Test {
     uint64 internal constant UNLOCK = 1_798_722_000;
     uint64 internal constant EXPIRY = 1_798_808_400;
-    bytes32 internal constant ROOT = 0xd6eaf8d2ae46faa767fe2d207e521857f598af24b0fc3979da7c368142b8d74a;
 
     struct ExpectedClaim {
         bool claimed;
         address claimant;
         uint64 claimedAt;
+        bytes32 leaf;
     }
 
     TimeLockMerkleDropH20 public immutable drop;
@@ -26,6 +27,9 @@ contract TimeLockMerkleDropH20Handler is Test {
     RecordingSweepReceiver public immutable rejectingRecipient;
     uint256[18] public indices;
     mapping(uint256 => ExpectedClaim) public expectedClaims;
+    bytes32 internal root;
+    bytes32[] internal leaves;
+    bytes32[][] internal proofs;
 
     address public expectedOwner;
     address public expectedPendingOwner;
@@ -35,7 +39,6 @@ contract TimeLockMerkleDropH20Handler is Test {
     uint256 public expectedClaimCount;
     uint256 public lastTimestamp;
     bool public expired;
-    bool public renounced;
     bool public violated;
 
     // Checked by the deterministic handler exercise, not assumed for every random sequence.
@@ -43,6 +46,7 @@ contract TimeLockMerkleDropH20Handler is Test {
     uint256 public rejectedClaims;
     uint256 public successfulSweeps;
     uint256 public rejectedSweeps;
+    uint256 public rejectedRenounces;
     uint256 public handovers;
     uint256 public ordinaryDeposits;
     uint256 public forcedDeposits;
@@ -51,6 +55,11 @@ contract TimeLockMerkleDropH20Handler is Test {
         drop = drop_;
         expectedOwner = drop_.owner();
         lastTimestamp = block.timestamp;
+        root = KnownDropTree.root();
+        for (uint256 i; i < KnownDropTree.COUNT; ++i) {
+            leaves.push(KnownDropTree.leaf(i));
+            proofs.push(KnownDropTree.proof(i));
+        }
         actors = [makeAddr("invariant-alice"), makeAddr("invariant-bob"), makeAddr("invariant-carol")];
         recipients[0] = new RecordingSweepReceiver();
         recipients[1] = new RecordingSweepReceiver();
@@ -100,16 +109,28 @@ contract TimeLockMerkleDropH20Handler is Test {
     }
 
     function claimValid(uint256 indexSeed, uint256 actorSeed) external {
-        _claim(indices[indexSeed % indices.length], actors[actorSeed % actors.length], ROOT);
+        uint256 i = (actorSeed / actors.length) % leaves.length;
+        _claim(indices[indexSeed % indices.length], actors[actorSeed % actors.length], leaves[i], proofs[i], true);
     }
 
-    function claimInvalid(uint256 indexSeed, uint256 actorSeed) external {
-        // Empty proof with zero leaf is deterministically invalid for the fixed, nonzero root.
-        _claim(indices[indexSeed % indices.length], actors[actorSeed % actors.length], bytes32(0));
+    function claimInvalid(uint256 indexSeed, uint256 actorSeed, uint256 kindSeed) external {
+        uint256 kind = kindSeed % 4;
+        bytes32 leaf; // kind 0: zero leaf with a real proof
+        bytes32[] memory proof = proofs[0];
+        if (kind == 1) {
+            leaf = leaves[1]; // a real leaf with another leaf's proof
+        } else if (kind == 2) {
+            leaf = leaves[0]; // a real leaf with no proof
+            proof = new bytes32[](0);
+        } else if (kind == 3) {
+            leaf = root; // satisfies MerkleProof.verify, but the root is public and not a leaf
+            proof = new bytes32[](0);
+        }
+        _claim(indices[indexSeed % indices.length], actors[actorSeed % actors.length], leaf, proof, false);
     }
 
     /// @dev Monotonic time throughout random sequences; exact boundary cases are selected frequently.
-    ///      The full-width timestamp defect is separately reproduced, not silently blessed here.
+    ///      Timestamps that no longer fit in uint64 are covered by the stateless tests.
     function advanceTime(uint256 modeSeed, uint256 stepSeed) external {
         uint256 mode = modeSeed % 6;
         uint256 currentTime = vm.getBlockTimestamp();
@@ -130,8 +151,7 @@ contract TimeLockMerkleDropH20Handler is Test {
 
     function sweepOwner(uint256 recipientSeed) external {
         uint256 recipientIndex = recipientSeed % recipients.length;
-        address caller = expectedOwner == address(0) ? actors[0] : expectedOwner;
-        _sweep(caller, payable(address(recipients[recipientIndex])), recipientIndex, false);
+        _sweep(expectedOwner, payable(address(recipients[recipientIndex])), recipientIndex, false);
     }
 
     function sweepUnauthorized(uint256 actorSeed, uint256 recipientSeed) external {
@@ -139,16 +159,18 @@ contract TimeLockMerkleDropH20Handler is Test {
         _sweep(_nonOwner(actorSeed), payable(address(recipients[recipientIndex])), recipientIndex, false);
     }
 
-    function sweepInvalidRecipient(bool useZero) external {
-        address payable recipient = useZero ? payable(address(0)) : payable(address(rejectingRecipient));
-        address caller = expectedOwner == address(0) ? actors[0] : expectedOwner;
-        _sweep(caller, recipient, 0, !useZero);
+    function sweepInvalidRecipient(uint256 kindSeed) external {
+        uint256 kind = kindSeed % 3;
+        address payable recipient = payable(address(0));
+        if (kind == 1) recipient = payable(address(drop));
+        else if (kind == 2) recipient = payable(address(rejectingRecipient));
+        _sweep(expectedOwner, recipient, 0, kind == 2);
     }
 
     function nominateOwner(uint256 candidateSeed, bool authorized) external {
         uint256 candidateIndex = candidateSeed % (actors.length + 1);
         address candidate = candidateIndex == actors.length ? address(0) : actors[candidateIndex];
-        address caller = authorized && expectedOwner != address(0) ? expectedOwner : _nonOwner(candidateSeed);
+        address caller = authorized ? expectedOwner : _nonOwner(candidateSeed);
         bytes memory expectedError;
         if (caller != expectedOwner) {
             expectedError = abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, caller);
@@ -175,22 +197,15 @@ contract TimeLockMerkleDropH20Handler is Test {
         }
     }
 
+    /// @dev Refused for everyone, the owner included; ownership and any nomination stay as they were.
     function renounce(bool authorized) external {
-        address caller = authorized && expectedOwner != address(0) ? expectedOwner : _nonOwner(0);
-        bytes memory expectedError;
-        if (caller != expectedOwner) {
-            expectedError = abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, caller);
-        }
-        vm.prank(caller);
+        vm.prank(authorized ? expectedOwner : _nonOwner(0));
         (bool ok, bytes memory result) = address(drop).call(abi.encodeCall(drop.renounceOwnership, ()));
-        if (_matches(ok, result, expectedError) && ok) {
-            expectedOwner = address(0);
-            expectedPendingOwner = address(0);
-            renounced = true;
-        }
+        _matches(ok, result, abi.encodeWithSelector(TimeLockMerkleDropH20.RenounceDisabled.selector));
+        if (!ok) ++rejectedRenounces;
     }
 
-    function _claim(uint256 index, address actor, bytes32 leaf) internal {
+    function _claim(uint256 index, address actor, bytes32 leaf, bytes32[] memory proof, bool validProof) internal {
         bytes memory expectedError;
         uint64 timestamp = uint64(block.timestamp); // Handler's time range is documented above.
         if (block.timestamp < UNLOCK) {
@@ -199,16 +214,16 @@ contract TimeLockMerkleDropH20Handler is Test {
             expectedError = abi.encodeWithSelector(TimeLockMerkleDropH20.DropExpired.selector, EXPIRY, timestamp);
         } else if (expectedClaims[index].claimed) {
             expectedError = abi.encodeWithSelector(TimeLockMerkleDropH20.AlreadyClaimed.selector, index);
-        } else if (leaf != ROOT) {
+        } else if (!validProof) {
             expectedError = abi.encodeWithSelector(TimeLockMerkleDropH20.InvalidProof.selector);
         }
         uint256 balanceBefore = address(drop).balance;
         vm.prank(actor);
-        (bool ok, bytes memory result) = address(drop).call(abi.encodeCall(drop.claim, (index, leaf, new bytes32[](0))));
+        (bool ok, bytes memory result) = address(drop).call(abi.encodeCall(drop.claim, (index, leaf, proof)));
         bool matched = _matches(ok, result, expectedError);
         _check(address(drop).balance == balanceBefore);
         if (matched && ok) {
-            expectedClaims[index] = ExpectedClaim(true, actor, timestamp);
+            expectedClaims[index] = ExpectedClaim(true, actor, timestamp, leaf);
             ++expectedClaimCount;
             ++successfulClaims;
         } else if (!ok) {
@@ -226,6 +241,8 @@ contract TimeLockMerkleDropH20Handler is Test {
                 abi.encodeWithSelector(TimeLockMerkleDropH20.NotYetExpired.selector, EXPIRY, uint64(block.timestamp));
         } else if (recipient == address(0)) {
             expectedError = abi.encodeWithSelector(TimeLockMerkleDropH20.ZeroAddress.selector);
+        } else if (recipient == address(drop)) {
+            expectedError = abi.encodeWithSelector(TimeLockMerkleDropH20.SweepToSelf.selector);
         } else if (amount == 0) {
             expectedError = abi.encodeWithSelector(TimeLockMerkleDropH20.NothingToSweep.selector);
         } else if (rejects) {
